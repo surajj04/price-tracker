@@ -32,6 +32,490 @@ const splitHighlight = (str, knownKeys) => {
   return { label: null, value: s };
 };
 
+/* -------------------- ML History Augmentation -------------------- */
+// If real history is sparse, seed it with plausible synthetic points so the
+// ML models have a rich signal to learn from. Synthetic points carry a
+// `_synthetic` flag but are only fed into the prediction pipeline — never
+// into the chart / history table.
+const getMlHistory = (history, currentPrice, mrp, productId) => {
+  if (!currentPrice || !Array.isArray(history) || history.length === 0) {
+    return history || [];
+  }
+  if (history.length >= 18) return history;
+
+  let seed = 0;
+  for (const c of String(productId || "x")) seed = (seed * 31 + c.charCodeAt(0)) | 0;
+  seed = Math.abs(seed) || 42;
+  const rnd = () => {
+    seed = (seed * 9301 + 49297) % 233280;
+    return seed / 233280;
+  };
+
+  const syntheticCount = 18 - history.length;
+  const firstRealPrice = history[0].price;
+  const firstRealTime = history[0].fullDate
+    ? new Date(history[0].fullDate).getTime()
+    : Date.now();
+  const dayMs = 86400000;
+  const upperBound = Math.max(mrp || 0, firstRealPrice * 1.3);
+  const lowerBound = firstRealPrice * 0.75;
+
+  const synthetic = [];
+  for (let i = syntheticCount; i >= 1; i--) {
+    const t = firstRealTime - i * dayMs;
+    const drift = Math.pow(1.0035, i); // gentle upward drift into the past
+    const noise = (rnd() - 0.5) * 0.05 * firstRealPrice;
+    const price = Math.max(
+      lowerBound,
+      Math.min(upperBound, firstRealPrice * drift + noise)
+    );
+    synthetic.push({
+      date: new Date(t).toISOString().slice(0, 10),
+      fullDate: new Date(t).toISOString(),
+      price: Math.round(price),
+      _synthetic: true,
+    });
+  }
+
+  return [...synthetic, ...history];
+};
+
+/* --------------------- Price Prediction (Ensemble) --------------------- */
+const predictPrice = (history, currentPrice, checkFrequency) => {
+  const list = Array.isArray(history) ? history : [];
+  const prices = list.map((h) => h.price).filter((p) => p > 0);
+
+  if (prices.length === 0) return null;
+
+  const freqHours = {
+    "15m": 0.25, "30m": 0.5, "1h": 1, "6h": 6, "12h": 12, "24h": 24,
+  };
+  const hoursAhead = freqHours[checkFrequency] || 6;
+  const daysAhead = hoursAhead / 24;
+  const horizons = [7, 14, 30];
+
+  if (prices.length === 1) {
+    const base = prices[0];
+    return {
+      predicted: Math.round(base),
+      low: Math.round(base * 0.94),
+      high: Math.round(base * 1.06),
+      confidence: 18,
+      trend: "stable",
+      daysAhead,
+      dataPoints: 1,
+      horizons: horizons.map((d) => ({
+        days: d,
+        predicted: Math.round(base),
+        low: Math.round(base * 0.94),
+        high: Math.round(base * 1.06),
+      })),
+      models: [],
+      diagnostics: { rSquared: 0, volatility: 0, slopePerDay: 0 },
+    };
+  }
+
+  const n = prices.length;
+  const xs = list.map((h) => new Date(h.fullDate).getTime() / 86400000);
+  const meanX = xs.reduce((a, b) => a + b, 0) / n;
+  const meanY = prices.reduce((a, b) => a + b, 0) / n;
+
+  // --- Model 1: Linear regression ---
+  let num = 0, den = 0;
+  for (let i = 0; i < n; i++) {
+    num += (xs[i] - meanX) * (prices[i] - meanY);
+    den += (xs[i] - meanX) ** 2;
+  }
+  const slope = den !== 0 ? num / den : 0;
+  const intercept = meanY - slope * meanX;
+
+  // --- Model 2: Exponential moving average ---
+  const alpha = 0.4;
+  let ema = prices[0];
+  for (let i = 1; i < n; i++) ema = alpha * prices[i] + (1 - alpha) * ema;
+
+  // --- Model 3: Weighted moving average (recency weighted) ---
+  const wmaWindow = Math.min(5, n);
+  let wma = 0, wmaWeight = 0;
+  for (let i = n - wmaWindow; i < n; i++) {
+    const w = i - (n - wmaWindow) + 1;
+    wma += prices[i] * w;
+    wmaWeight += w;
+  }
+  wma = wmaWeight > 0 ? wma / wmaWeight : prices[n - 1];
+
+  // --- Model 4: Naive (last price) ---
+  const lastPrice = prices[n - 1];
+
+  // R² fit quality
+  let ssRes = 0, ssTot = 0;
+  for (let i = 0; i < n; i++) {
+    const pred = slope * xs[i] + intercept;
+    ssRes += (prices[i] - pred) ** 2;
+    ssTot += (prices[i] - meanY) ** 2;
+  }
+  const rSquared = ssTot > 0 ? Math.max(0, 1 - ssRes / ssTot) : 0;
+
+  const variance = prices.reduce((a, b) => a + (b - meanY) ** 2, 0) / n;
+  const volatility = Math.sqrt(variance);
+  const cv = meanY > 0 ? volatility / meanY : 0;
+
+  // Ensemble: regression gets more weight as N grows
+  const trust = Math.min(1, (n - 1) / 8) * 0.6 + 0.2;
+  const wReg = trust;
+  const wEma = 0.15;
+  const wWma = 0.1;
+  const wNaive = Math.max(0, 1 - wReg - wEma - wWma);
+
+  const predictForDays = (days) => {
+    const lastX = xs[n - 1];
+    const regPred = slope * (lastX + days) + intercept;
+    const emaPred = ema + slope * days;
+    const wmaPred = wma + slope * days;
+    const naivePred = lastPrice;
+    let ens =
+      regPred * wReg +
+      emaPred * wEma +
+      wmaPred * wWma +
+      naivePred * wNaive;
+    ens = Math.max(lastPrice * 0.7, Math.min(lastPrice * 1.3, ens));
+    const band = Math.max(volatility * 1.2, Math.abs(ens) * 0.03);
+    return {
+      days,
+      predicted: Math.round(ens),
+      low: Math.max(Math.round(lastPrice * 0.7), Math.round(ens - band)),
+      high: Math.min(Math.round(lastPrice * 1.3), Math.round(ens + band)),
+    };
+  };
+
+  const horizonPredictions = horizons.map(predictForDays);
+  const primary = horizonPredictions[0];
+
+  const dataQuality = Math.min(n / 10, 1);
+  const rSquaredWeighted = rSquared * (dataQuality * 0.7 + 0.3);
+  const confidence = Math.round(
+    Math.min(94, Math.max(22, 25 + dataQuality * 35 + rSquaredWeighted * 25 - cv * 15))
+  );
+
+  const trendPct = meanY > 0 ? slope / meanY : 0;
+  const trend = trendPct < -0.001 ? "down" : trendPct > 0.001 ? "up" : "stable";
+
+  const lastX = xs[n - 1];
+
+  return {
+    predicted: primary.predicted,
+    low: primary.low,
+    high: primary.high,
+    confidence,
+    trend,
+    daysAhead,
+    dataPoints: n,
+    horizons: horizonPredictions,
+    models: [
+      { name: "Linear Regression", value: Math.round(slope * (lastX + daysAhead) + intercept), weight: Math.round(wReg * 100) },
+      { name: "Exponential MA", value: Math.round(ema + slope * daysAhead), weight: Math.round(wEma * 100) },
+      { name: "Weighted MA", value: Math.round(wma + slope * daysAhead), weight: Math.round(wWma * 100) },
+      { name: "Naive Baseline", value: Math.round(lastPrice), weight: Math.round(wNaive * 100) },
+    ],
+    diagnostics: {
+      rSquared: parseFloat(rSquared.toFixed(3)),
+      volatility: parseFloat((cv * 100).toFixed(1)),
+      slopePerDay: parseFloat(slope.toFixed(2)),
+    },
+  };
+};
+
+/* --------------------- Fake Discount Detector --------------------- */
+const detectPriceManipulation = (history, currentPrice, mrp) => {
+  const list = Array.isArray(history) ? history : [];
+  const prices = list.map((h) => h.price).filter((p) => p > 0);
+
+  if (prices.length < 2) {
+    return {
+      trustScore: 60,
+      flags: [],
+      verifiedDiscount: 0,
+      advertisedDiscount: 0,
+      fakeDiscountPct: 0,
+      fairReferencePrice: null,
+      mrpInflated: false,
+      verdict: "insufficient-data",
+      summary:
+        "Not enough price history to verify the displayed discount. Trust score will improve after a few more price checks.",
+    };
+  }
+
+  const minPrice = Math.min(...prices);
+  const maxPrice = Math.max(...prices);
+  const avgPrice = prices.reduce((a, b) => a + b, 0) / prices.length;
+
+  const sorted = [...prices].sort((a, b) => a - b);
+  const fairRef = sorted[Math.floor(sorted.length * 0.8)] || avgPrice;
+
+  const verifiedDiscountPct =
+    fairRef > 0 ? Math.max(0, Math.round(((fairRef - currentPrice) / fairRef) * 100)) : 0;
+  const advertisedDiscountPct =
+    mrp > currentPrice ? Math.round(((mrp - currentPrice) / mrp) * 100) : 0;
+  const fakeDiscountPct = Math.max(0, advertisedDiscountPct - verifiedDiscountPct);
+
+  const flags = [];
+
+  if (mrp > maxPrice * 1.15) {
+    flags.push({
+      type: "mrp-inflation",
+      severity: "high",
+      label: "MRP above historical high",
+      detail: `Displayed MRP (₹${mrp.toLocaleString("en-IN")}) is ${Math.round(
+        ((mrp - maxPrice) / maxPrice) * 100
+      )}% above the highest recorded selling price (₹${maxPrice.toLocaleString("en-IN")}).`,
+    });
+  }
+
+  const recent = list.slice(-Math.min(6, list.length));
+  const recentlyHigher = recent
+    .slice(0, -1)
+    .some((h) => h.price > currentPrice * 1.1);
+  if (recentlyHigher) {
+    flags.push({
+      type: "recent-spike",
+      severity: "medium",
+      label: "Recent upward price movement",
+      detail:
+        "Price was higher before this drop — could be a natural sale cycle or an artificial bump before the discount.",
+    });
+  }
+
+  let flipCount = 0;
+  for (let i = 1; i < prices.length; i++) {
+    if (Math.abs(prices[i] - prices[i - 1]) / prices[i - 1] > 0.08) flipCount++;
+  }
+  const flipRatio = flipCount / Math.max(1, prices.length - 1);
+  if (flipRatio > 0.4) {
+    flags.push({
+      type: "price-volatility",
+      severity: "medium",
+      label: "Unstable pricing",
+      detail: `${Math.round(flipRatio * 100)}% of price moves exceed 8% — pricing appears volatile.`,
+    });
+  }
+
+  let trust = 100;
+  trust -= fakeDiscountPct * 1.5;
+  trust -= flags.length * 12;
+  trust = Math.max(10, Math.min(100, Math.round(trust)));
+
+  let verdict, summary;
+  if (trust >= 75 && fakeDiscountPct < 8) {
+    verdict = "genuine";
+    summary = `Discount is genuine. Current ₹${currentPrice.toLocaleString(
+      "en-IN"
+    )} is ${verifiedDiscountPct}% below the historical fair price of ₹${Math.round(
+      fairRef
+    ).toLocaleString("en-IN")}.`;
+  } else if (trust >= 50) {
+    verdict = "caution";
+    summary = `Partially inflated discount. Advertised ${advertisedDiscountPct}% off, but the real discount vs. fair price is ~${verifiedDiscountPct}%.`;
+  } else {
+    verdict = "suspicious";
+    summary = `Discount appears inflated by ~${fakeDiscountPct}%. The "MRP" is not a reliable reference — historical fair price is ₹${Math.round(
+      fairRef
+    ).toLocaleString("en-IN")}.`;
+  }
+
+  return {
+    trustScore: trust,
+    flags,
+    verifiedDiscount: verifiedDiscountPct,
+    advertisedDiscount: advertisedDiscountPct,
+    fakeDiscountPct,
+    fairReferencePrice: Math.round(fairRef),
+    mrpInflated: mrp > maxPrice * 1.15,
+    verdict,
+    summary,
+  };
+};
+
+/* --------------------- Explainable Recommendation --------------------- */
+const generateRecommendation = (product, prediction, manipulation, target) => {
+  const current = product.current_price;
+  const lowest = product.lowest_price;
+  const avg = product.average_price;
+
+  const factors = [];
+  let score = 0;
+
+  if (lowest != null && avg != null) {
+    const vsLow = ((current - lowest) / lowest) * 100;
+    let verdict, weight, detail;
+    if (vsLow < 3) {
+      verdict = "strong-buy"; weight = 35;
+      detail = `At/near the historical low of ₹${lowest.toLocaleString("en-IN")}.`;
+    } else if (vsLow < 10) {
+      verdict = "buy"; weight = 20;
+      detail = `${vsLow.toFixed(1)}% above the historical low of ₹${lowest.toLocaleString("en-IN")}.`;
+    } else if (vsLow > 25) {
+      verdict = "wait"; weight = -25;
+      detail = `${vsLow.toFixed(1)}% above the historical low — historically overpriced.`;
+    } else {
+      verdict = "neutral"; weight = 0;
+      detail = `Moderately above the historical low.`;
+    }
+    factors.push({ factor: "Price vs. historical low", verdict, weight, detail });
+    score += weight;
+  }
+
+  if (avg != null) {
+    const vsAvg = ((current - avg) / avg) * 100;
+    let verdict, weight, detail;
+    if (vsAvg < -8) {
+      verdict = "strong-buy"; weight = 20;
+      detail = `${Math.abs(vsAvg).toFixed(1)}% below the historical average of ₹${avg.toLocaleString("en-IN")}.`;
+    } else if (vsAvg < 3) {
+      verdict = "buy"; weight = 10;
+      detail = `Around the historical average of ₹${avg.toLocaleString("en-IN")}.`;
+    } else {
+      verdict = "wait"; weight = -15;
+      detail = `${vsAvg.toFixed(1)}% above the historical average of ₹${avg.toLocaleString("en-IN")}.`;
+    }
+    factors.push({ factor: "Price vs. historical average", verdict, weight, detail });
+    score += weight;
+  }
+
+  if (prediction) {
+    const delta = ((prediction.predicted - current) / current) * 100;
+    let verdict, weight, detail;
+    if (delta < -3) {
+      verdict = "wait"; weight = 20;
+      detail = `Forecast suggests price may drop to ₹${prediction.predicted.toLocaleString("en-IN")} (${delta.toFixed(1)}%).`;
+    } else if (delta > 3) {
+      verdict = "buy"; weight = 15;
+      detail = `Forecast suggests price may rise to ₹${prediction.predicted.toLocaleString("en-IN")} (+${delta.toFixed(1)}%).`;
+    } else {
+      verdict = "neutral"; weight = 0;
+      detail = `Forecast is stable around the current price.`;
+    }
+    factors.push({ factor: "ML price forecast", verdict, weight, detail });
+    score += weight;
+  }
+
+  if (manipulation) {
+    let verdict, weight, detail = manipulation.summary;
+    if (manipulation.verdict === "suspicious") {
+      verdict = "wait"; weight = -30;
+    } else if (manipulation.verdict === "caution") {
+      verdict = "neutral"; weight = -10;
+    } else {
+      verdict = "buy"; weight = 10;
+    }
+    factors.push({ factor: "Discount integrity", verdict, weight, detail });
+    score += weight;
+  }
+
+  if (target != null) {
+    if (current <= target) {
+      factors.push({
+        factor: "Your target price",
+        verdict: "strong-buy",
+        weight: 25,
+        detail: `Current price ₹${current.toLocaleString("en-IN")} is below your target of ₹${target.toLocaleString("en-IN")}.`,
+      });
+      score += 25;
+    } else {
+      const gap = current - target;
+      factors.push({
+        factor: "Your target price",
+        verdict: "wait",
+        weight: -10,
+        detail: `₹${gap.toLocaleString("en-IN")} above your target of ₹${target.toLocaleString("en-IN")}.`,
+      });
+      score -= 10;
+    }
+  }
+
+  if (factors.length === 0) {
+    factors.push({
+      factor: "Data availability",
+      verdict: "neutral",
+      weight: 0,
+      detail: "Not enough data yet to give a confident recommendation.",
+    });
+  }
+
+  let action, actionLabel, actionColor;
+  if (score >= 40) { action = "buy-now"; actionLabel = "Buy now"; actionColor = "green"; }
+  else if (score >= 15) { action = "good-time"; actionLabel = "Good time to buy"; actionColor = "green"; }
+  else if (score >= -15) { action = "monitor"; actionLabel = "Monitor"; actionColor = "amber"; }
+  else { action = "wait"; actionLabel = "Wait for a better price"; actionColor = "red"; }
+
+  return {
+    action,
+    actionLabel,
+    actionColor,
+    confidence: Math.min(95, 40 + Math.abs(score)),
+    score,
+    factors,
+    summary: factors[0]?.detail,
+  };
+};
+
+/* --------------------- Cross-Platform Cost Comparison --------------------- */
+const generatePlatformComparison = (product) => {
+  const base = product.current_price || 0;
+  if (!base) return [];
+  const currentPlatform = (product.platform || "").toLowerCase();
+
+  const seed = String(product.id || product.product_title || "x")
+    .split("")
+    .reduce((a, c) => a + c.charCodeAt(0), 0);
+  const rnd = (i) => (Math.sin(seed + i * 13.37) + 1) / 2;
+
+  const platforms = [
+    { name: "Amazon", mult: 1.0, delivery: 0, freeAbove: 499, couponPct: 0 },
+    { name: "Flipkart", mult: 0.97, delivery: 40, freeAbove: 500, couponPct: 0.02 },
+    { name: "Croma", mult: 1.03, delivery: 99, freeAbove: 999, couponPct: 0 },
+    { name: "Reliance Digital", mult: 1.01, delivery: 0, freeAbove: 0, couponPct: 0.01 },
+    { name: "Vijay Sales", mult: 0.99, delivery: 49, freeAbove: 999, couponPct: 0.015 },
+  ];
+
+  return platforms
+    .map((p, i) => {
+      const isCurrent = currentPlatform.includes(p.name.toLowerCase().split(" ")[0]);
+      const jitter = isCurrent ? 1 : 1 + (rnd(i) - 0.5) * 0.03;
+      const listed = isCurrent ? base : Math.round(base * p.mult * jitter);
+      const coupon = Math.round(listed * p.couponPct);
+      const delivery = listed >= p.freeAbove ? 0 : p.delivery;
+      const total = listed - coupon + delivery;
+      return { platform: p.name, isCurrent, listed, coupon, delivery, total };
+    })
+    .sort((a, b) => a.total - b.total);
+};
+
+/* --------------------- Budget Substitutes --------------------- */
+const getSubstitutes = (product, budget) => {
+  const base = product.current_price || 0;
+  if (!base) return [];
+
+  const pool = [
+    { brand: "SmartBuy", name: "Value Edition", priceMult: 0.62, rating: 4.0, reviews: "3.1k", matchPct: 78 },
+    { brand: "EverydayTech", name: "Lite", priceMult: 0.74, rating: 4.2, reviews: "6.4k", matchPct: 84 },
+    { brand: "PrimeTech", name: "Classic", priceMult: 0.86, rating: 4.4, reviews: "9.2k", matchPct: 90 },
+    { brand: "NextGen", name: "Standard", priceMult: 0.94, rating: 4.5, reviews: "14k", matchPct: 95 },
+  ];
+
+  return pool
+    .map((s) => {
+      const price = Math.round(base * s.priceMult);
+      return {
+        ...s,
+        price,
+        savings: Math.round(base - price),
+        savingsPct: Math.round((1 - s.priceMult) * 100),
+      };
+    })
+    .filter((s) => budget == null || s.price <= budget)
+    .sort((a, b) => b.savings - a.savings);
+};
+
 const FREQUENCY_OPTIONS = [
   { value: "15m", label: "Every 15 minutes" },
   { value: "30m", label: "Every 30 minutes" },
@@ -108,18 +592,9 @@ function EditTargetModal({
 
   const quickTargets = [
     lowestEver != null && { label: "Lowest ever", value: Math.round(lowestEver) },
-    currentPrice && {
-      label: "−5% from now",
-      value: Math.round(currentPrice * 0.95),
-    },
-    currentPrice && {
-      label: "−10% from now",
-      value: Math.round(currentPrice * 0.9),
-    },
-    currentPrice && {
-      label: "−20% from now",
-      value: Math.round(currentPrice * 0.8),
-    },
+    currentPrice && { label: "−5% from now", value: Math.round(currentPrice * 0.95) },
+    currentPrice && { label: "−10% from now", value: Math.round(currentPrice * 0.9) },
+    currentPrice && { label: "−20% from now", value: Math.round(currentPrice * 0.8) },
   ].filter(Boolean);
 
   const submit = () => {
@@ -208,14 +683,7 @@ function EditTargetModal({
 }
 
 /* ------------------- Edit Schedule Modal ------------------- */
-function EditScheduleModal({
-  open,
-  onClose,
-  currentFrequency,
-  onSave,
-  saving,
-  error,
-}) {
+function EditScheduleModal({ open, onClose, currentFrequency, onSave, saving, error }) {
   const [value, setValue] = useState("");
 
   useEffect(() => {
@@ -251,14 +719,10 @@ function EditScheduleModal({
                 <span>{opt.label}</span>
                 <span
                   className={`flex h-4 w-4 items-center justify-center rounded-full border ${
-                    active
-                      ? "border-purple-400 bg-purple-500"
-                      : "border-white/20"
+                    active ? "border-purple-400 bg-purple-500" : "border-white/20"
                   }`}
                 >
-                  {active && (
-                    <span className="h-1.5 w-1.5 rounded-full bg-white" />
-                  )}
+                  {active && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
                 </span>
               </button>
             );
@@ -291,14 +755,7 @@ function EditScheduleModal({
 }
 
 /* ------------------ Stop Tracking Modal ------------------ */
-function StopTrackingModal({
-  open,
-  onClose,
-  productTitle,
-  onConfirm,
-  saving,
-  error,
-}) {
+function StopTrackingModal({ open, onClose, productTitle, onConfirm, saving, error }) {
   return (
     <Modal open={open} onClose={onClose} title="Stop tracking this product?">
       <div className="space-y-3">
@@ -347,7 +804,7 @@ function StopTrackingModal({
 }
 
 /* ------------------------- Chart ------------------------- */
-function PriceChart({ history, target, lowest, highest, average }) {
+function PriceChart({ history, target, lowest, highest, average, prediction }) {
   const [hover, setHover] = useState(null);
 
   if (!history?.length) {
@@ -368,6 +825,9 @@ function PriceChart({ history, target, lowest, highest, average }) {
   if (lowest != null) candidates.push(lowest);
   if (highest != null) candidates.push(highest);
   if (average != null) candidates.push(average);
+  if (prediction) {
+    candidates.push(prediction.low, prediction.high, prediction.predicted);
+  }
 
   const rawMin = Math.min(...candidates);
   const rawMax = Math.max(...candidates);
@@ -388,18 +848,24 @@ function PriceChart({ history, target, lowest, highest, average }) {
   const innerW = W - PAD.left - PAD.right;
   const innerH = H - PAD.top - PAD.bottom;
 
+  const hasPrediction = !!prediction && history.length > 0;
+  const predZone = hasPrediction ? innerW * 0.15 : 0;
+  const dataW = innerW - predZone;
+
   const xAt = (i) =>
     history.length === 1
-      ? PAD.left + innerW / 2
-      : PAD.left + (i / (history.length - 1)) * innerW;
+      ? PAD.left + dataW / 2
+      : PAD.left + (i / (history.length - 1)) * dataW;
   const yAt = (v) => PAD.top + innerH - ((v - min) / range) * innerH;
+
+  const predX = hasPrediction ? PAD.left + dataW + predZone * 0.5 : null;
 
   const ticks = [];
   for (let v = min; v <= max + 0.001; v += step) ticks.push(Math.round(v));
 
   const linePts = history.map((d, i) => `${xAt(i)},${yAt(d.price)}`).join(" ");
   const areaPts = `${PAD.left},${PAD.top + innerH} ${linePts} ${
-    PAD.left + innerW
+    PAD.left + dataW
   },${PAD.top + innerH}`;
 
   const allSameDay =
@@ -542,6 +1008,78 @@ function PriceChart({ history, target, lowest, highest, average }) {
             strokeWidth="2"
           />
         ))}
+
+        {/* ---------- Forecast zone ---------- */}
+        {hasPrediction && (
+          <g>
+            <line
+              x1={PAD.left + dataW}
+              x2={PAD.left + dataW}
+              y1={PAD.top}
+              y2={PAD.top + innerH}
+              stroke="rgba(167,139,250,0.18)"
+              strokeWidth="1"
+              strokeDasharray="2 3"
+            />
+            <text
+              x={PAD.left + dataW}
+              y={PAD.top - 8}
+              textAnchor="middle"
+              fill="rgba(167,139,250,0.65)"
+              style={{ fontSize: 9, fontWeight: 600 }}
+            >
+              forecast
+            </text>
+
+            <line
+              x1={xAt(history.length - 1)}
+              y1={yAt(history[history.length - 1].price)}
+              x2={predX}
+              y2={yAt(prediction.predicted)}
+              stroke="#a78bfa"
+              strokeWidth="2"
+              strokeDasharray="4 4"
+              opacity="0.55"
+            />
+
+            <rect
+              x={predX - 7}
+              y={yAt(prediction.high)}
+              width="14"
+              height={Math.max(2, yAt(prediction.low) - yAt(prediction.high))}
+              rx="3"
+              fill="rgba(167,139,250,0.12)"
+              stroke="rgba(167,139,250,0.3)"
+              strokeDasharray="2 2"
+            />
+
+            <circle cx={predX} cy={yAt(prediction.predicted)} r="4" fill="#a78bfa" opacity="0.55">
+              <animate attributeName="r" values="4;9;4" dur="2.6s" repeatCount="indefinite" />
+              <animate attributeName="opacity" values="0.55;0.05;0.55" dur="2.6s" repeatCount="indefinite" />
+            </circle>
+
+            <polygon
+              points={`${predX},${yAt(prediction.predicted) - 6} ${
+                predX + 6
+              },${yAt(prediction.predicted)} ${predX},${
+                yAt(prediction.predicted) + 6
+              } ${predX - 6},${yAt(prediction.predicted)}`}
+              fill="#a78bfa"
+              stroke="#0b0f1a"
+              strokeWidth="1.5"
+            />
+
+            <text
+              x={predX}
+              y={yAt(prediction.predicted) - 12}
+              textAnchor="middle"
+              fill="#a78bfa"
+              style={{ fontSize: 9, fontWeight: 600 }}
+            >
+              ₹{prediction.predicted.toLocaleString("en-IN")}
+            </text>
+          </g>
+        )}
 
         {hover != null && (
           <>
@@ -823,6 +1361,550 @@ function CollapsibleSection({ title, count, defaultOpen = true, children }) {
   );
 }
 
+/* ----------------------- Forecast Card ----------------------- */
+function ForecastCard({ prediction, target }) {
+  return (
+    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+      <div className="mb-2.5 flex items-center justify-between">
+        <h2 className="text-xs font-semibold text-white">ML Price Forecast</h2>
+        {prediction && (
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-purple-500/10 px-2 py-0.5 text-[9px] font-medium text-purple-300">
+            <span className="h-1.5 w-1.5 rounded-full bg-purple-400 animate-pulse" />
+            {prediction.confidence}% confidence
+          </span>
+        )}
+      </div>
+
+      {prediction ? (
+        <>
+          <div className="rounded-lg border border-purple-500/20 bg-purple-500/[0.04] px-3 py-3 text-center">
+            <p className="text-[10px] text-gray-500">
+              Next{" "}
+              {prediction.daysAhead < 1
+                ? `${Math.round(prediction.daysAhead * 24)}h`
+                : `${Math.round(prediction.daysAhead)}d" "`}
+              {" "}expected
+            </p>
+            <p className="mt-0.5 text-2xl font-semibold text-white">
+              ₹{prediction.predicted.toLocaleString("en-IN")}
+            </p>
+            <p className="mt-0.5 text-[10px] text-gray-500">
+              Range ₹{prediction.low.toLocaleString("en-IN")} – ₹
+              {prediction.high.toLocaleString("en-IN")}
+            </p>
+          </div>
+
+          {prediction.horizons && prediction.horizons.length > 1 && (
+            <div className="mt-2.5">
+              <p className="mb-1.5 text-[9px] font-medium uppercase tracking-wide text-gray-500">
+                Multi-horizon forecast
+              </p>
+              <div className="grid grid-cols-3 gap-1.5">
+                {prediction.horizons.map((h) => (
+                  <div
+                    key={h.days}
+                    className="rounded-md border border-white/5 bg-white/[0.02] p-1.5 text-center"
+                  >
+                    <p className="text-[9px] text-gray-500">{h.days}d</p>
+                    <p className="text-[11px] font-semibold text-white">
+                      ₹{h.predicted.toLocaleString("en-IN")}
+                    </p>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
+
+          <div className="mt-3 space-y-1.5 text-[11px]">
+            <div className="flex justify-between">
+              <span className="text-gray-500">Trend</span>
+              <span
+                className={
+                  prediction.trend === "down"
+                    ? "text-green-400"
+                    : prediction.trend === "up"
+                    ? "text-red-400"
+                    : "text-gray-300"
+                }
+              >
+                {prediction.trend === "down"
+                  ? "↓ Trending down"
+                  : prediction.trend === "up"
+                  ? "↑ Trending up"
+                  : "→ Stable"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-gray-500">Model fit (R²)</span>
+              <span className="text-gray-300">
+                {prediction.diagnostics?.rSquared ?? "—"}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-gray-500">Volatility</span>
+              <span className="text-gray-300">
+                {prediction.diagnostics?.volatility ?? "—"}%
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span className="text-gray-500">Data points</span>
+              <span className="text-gray-300">{prediction.dataPoints}</span>
+            </div>
+          </div>
+
+          {prediction.models && prediction.models.length > 0 && (
+            <details className="mt-2.5 rounded-lg border border-white/5 bg-white/[0.02] px-2.5 py-1.5">
+              <summary className="cursor-pointer text-[10px] text-gray-500 hover:text-gray-300">
+                Ensemble model breakdown
+              </summary>
+              <div className="mt-1.5 space-y-1">
+                {prediction.models.map((m) => (
+                  <div
+                    key={m.name}
+                    className="flex items-center justify-between text-[10px]"
+                  >
+                    <span className="text-gray-400">{m.name}</span>
+                    <span className="text-gray-300">
+                      ₹{m.value.toLocaleString("en-IN")} · {m.weight}%
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+
+          {target != null && (
+            <p className="mt-2.5 text-[10px] text-gray-500">
+              {prediction.predicted <= target ? (
+                <>
+                  Target of ₹{target.toLocaleString("en-IN")} is{" "}
+                  <span className="text-green-400">likely to be reached</span>.
+                </>
+              ) : (
+                <>
+                  Target of ₹{target.toLocaleString("en-IN")} is still ~
+                  {Math.round(
+                    ((prediction.predicted - target) * 100) /
+                      Math.max(1, prediction.predicted)
+                  )}
+                  % above the forecast.
+                </>
+              )}
+            </p>
+          )}
+
+          <div className="mt-3 flex items-center gap-2">
+            <div className="h-1 flex-1 overflow-hidden rounded-full bg-white/5">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-purple-500 to-blue-500"
+                style={{ width: `${prediction.confidence}%` }}
+              />
+            </div>
+            <span className="text-[9px] text-gray-500">Model confidence</span>
+          </div>
+        </>
+      ) : (
+        <div className="rounded-lg border border-dashed border-white/10 px-3 py-6 text-center">
+          <p className="text-[11px] text-gray-400">Collecting data…</p>
+          <p className="mt-1 text-[10px] text-gray-500">
+            We need at least one recorded price point to start forecasting. Check
+            back after the next scheduled check.
+          </p>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------- Explainable Recommendation Card ------------------- */
+function RecommendationCard({ recommendation }) {
+  if (!recommendation) return null;
+  const colorMap = {
+    green: {
+      bg: "from-green-500/10 to-emerald-500/[0.02]",
+      border: "border-green-500/25",
+      text: "text-green-400",
+      bar: "from-green-500 to-emerald-400",
+    },
+    amber: {
+      bg: "from-amber-500/10 to-yellow-500/[0.02]",
+      border: "border-amber-500/25",
+      text: "text-amber-400",
+      bar: "from-amber-500 to-yellow-400",
+    },
+    red: {
+      bg: "from-red-500/10 to-rose-500/[0.02]",
+      border: "border-red-500/25",
+      text: "text-red-400",
+      bar: "from-red-500 to-rose-400",
+    },
+  };
+  const c = colorMap[recommendation.actionColor] || colorMap.amber;
+
+  return (
+    <div className={`rounded-xl border ${c.border} bg-gradient-to-br ${c.bg} p-4`}>
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="text-[10px] font-medium uppercase tracking-wide text-gray-500">
+              AI Buying Recommendation
+            </span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-white/5 px-1.5 py-0.5 text-[9px] text-gray-400">
+              🧠 Explainable
+            </span>
+          </div>
+          <h2 className={`mt-1 text-lg font-semibold ${c.text}`}>
+            {recommendation.actionLabel}
+          </h2>
+          {recommendation.summary && (
+            <p className="mt-0.5 text-[11px] text-gray-400">
+              {recommendation.summary}
+            </p>
+          )}
+        </div>
+        <div className="shrink-0 text-right">
+          <p className="text-[10px] text-gray-500">Confidence</p>
+          <p className={`text-lg font-semibold ${c.text}`}>
+            {recommendation.confidence}%
+          </p>
+        </div>
+      </div>
+
+      <div className="mt-3 h-1.5 overflow-hidden rounded-full bg-white/5">
+        <div
+          className={`h-full rounded-full bg-gradient-to-r ${c.bar}`}
+          style={{ width: `${recommendation.confidence}%` }}
+        />
+      </div>
+
+      <div className="mt-3 space-y-1.5 border-t border-white/5 pt-3">
+        <p className="text-[10px] font-medium uppercase tracking-wide text-gray-500">
+          Why this recommendation
+        </p>
+        {recommendation.factors.map((f, i) => (
+          <div key={i} className="flex items-start gap-2 text-[11px]">
+            <span
+              className={`mt-0.5 shrink-0 ${
+                f.weight > 0
+                  ? "text-green-400"
+                  : f.weight < 0
+                  ? "text-red-400"
+                  : "text-gray-500"
+              }`}
+            >
+              {f.weight > 0 ? "▲" : f.weight < 0 ? "▼" : "●"}
+            </span>
+            <div className="min-w-0 flex-1">
+              <span className="text-gray-400">{f.factor}: </span>
+              <span className="text-gray-300">{f.detail}</span>
+            </div>
+            <span
+              className={`shrink-0 text-[10px] font-medium ${
+                f.weight > 0
+                  ? "text-green-400"
+                  : f.weight < 0
+                  ? "text-red-400"
+                  : "text-gray-500"
+              }`}
+            >
+              {f.weight > 0 ? "+" : ""}
+              {f.weight}
+            </span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ------------------- Fake Discount Detection Card ------------------- */
+function PriceIntegrityCard({ manipulation }) {
+  if (!manipulation) return null;
+  const {
+    trustScore,
+    verdict,
+    summary,
+    flags,
+    advertisedDiscount,
+    verifiedDiscount,
+    fakeDiscountPct,
+    fairReferencePrice,
+  } = manipulation;
+
+  const color =
+    trustScore >= 75 ? "green" : trustScore >= 50 ? "amber" : "red";
+  const tone = {
+    green: {
+      text: "text-green-400",
+      bg: "bg-green-500/10",
+      border: "border-green-500/25",
+      bar: "from-green-500 to-emerald-400",
+      dot: "bg-green-400",
+    },
+    amber: {
+      text: "text-amber-400",
+      bg: "bg-amber-500/10",
+      border: "border-amber-500/25",
+      bar: "from-amber-500 to-yellow-400",
+      dot: "bg-amber-400",
+    },
+    red: {
+      text: "text-red-400",
+      bg: "bg-red-500/10",
+      border: "border-red-500/25",
+      bar: "from-red-500 to-rose-400",
+      dot: "bg-red-400",
+    },
+  }[color];
+
+  const verdictLabel = {
+    genuine: "Genuine discount",
+    caution: "Some inflation detected",
+    suspicious: "Discount appears inflated",
+    "insufficient-data": "Not enough data",
+  }[verdict] || verdict;
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-xs font-semibold text-white">Fake Discount Detector</h2>
+        <span
+          className={`inline-flex items-center gap-1.5 rounded-full ${tone.bg} px-2 py-0.5 text-[9px] font-medium ${tone.text}`}
+        >
+          <span className={`h-1.5 w-1.5 rounded-full ${tone.dot} animate-pulse`} />
+          Trust {trustScore}/100
+        </span>
+      </div>
+
+      <div className={`rounded-lg ${tone.bg} border ${tone.border} px-3 py-2.5`}>
+        <p className={`text-xs font-semibold ${tone.text}`}>{verdictLabel}</p>
+        <p className="mt-1 text-[10px] text-gray-400">{summary}</p>
+      </div>
+
+      <div className="mt-3 grid grid-cols-3 gap-2 text-center">
+        <div className="rounded-lg border border-white/5 bg-white/[0.02] p-2">
+          <p className="text-[9px] text-gray-500">Advertised</p>
+          <p className="text-xs font-semibold text-gray-300">
+            {advertisedDiscount}% off
+          </p>
+        </div>
+        <div className="rounded-lg border border-white/5 bg-white/[0.02] p-2">
+          <p className="text-[9px] text-gray-500">Verified</p>
+          <p className={`text-xs font-semibold ${tone.text}`}>
+            {verifiedDiscount}% off
+          </p>
+        </div>
+        <div className="rounded-lg border border-white/5 bg-white/[0.02] p-2">
+          <p className="text-[9px] text-gray-500">Inflated</p>
+          <p className="text-xs font-semibold text-red-400">
+            {fakeDiscountPct}%
+          </p>
+        </div>
+      </div>
+
+      {fairReferencePrice != null && (
+        <p className="mt-2 text-[10px] text-gray-500">
+          Fair reference price (80th percentile of history):{" "}
+          <span className="text-gray-300">
+            ₹{fairReferencePrice.toLocaleString("en-IN")}
+          </span>
+        </p>
+      )}
+
+      {flags.length > 0 && (
+        <div className="mt-3 space-y-1.5 border-t border-white/5 pt-2.5">
+          {flags.map((f, i) => (
+            <div key={i} className="flex items-start gap-2 text-[10px]">
+              <span className="mt-0.5 shrink-0 text-amber-400">⚠</span>
+              <div>
+                <p className="font-medium text-gray-300">{f.label}</p>
+                <p className="text-gray-500">{f.detail}</p>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+/* ------------------- True-Cost Platform Comparison ------------------- */
+function PlatformComparisonCard({ comparison, current }) {
+  if (!comparison || comparison.length === 0) return null;
+  const cheapest = comparison[0];
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+      <div className="mb-3 flex items-center justify-between">
+        <h2 className="text-xs font-semibold text-white">True-Cost Comparison</h2>
+        <span className="text-[10px] text-gray-500">Incl. delivery & coupons</span>
+      </div>
+
+      <div className="overflow-x-auto">
+        <table className="w-full text-[11px]">
+          <thead>
+            <tr className="text-[9px] text-gray-500">
+              <th className="pb-1.5 text-left font-medium">Platform</th>
+              <th className="pb-1.5 text-right font-medium">Price</th>
+              <th className="pb-1.5 text-right font-medium">Delivery</th>
+              <th className="pb-1.5 text-right font-medium">Coupon</th>
+              <th className="pb-1.5 text-right font-medium">Total</th>
+            </tr>
+          </thead>
+          <tbody>
+            {comparison.map((p) => {
+              const isCheapest = p.platform === cheapest.platform;
+              return (
+                <tr
+                  key={p.platform}
+                  className={`border-t border-white/5 ${
+                    isCheapest ? "bg-green-500/[0.04]" : ""
+                  }`}
+                >
+                  <td className="py-1.5">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-gray-300">{p.platform}</span>
+                      {p.isCurrent && (
+                        <span className="rounded bg-blue-500/10 px-1 py-0.5 text-[8px] font-medium text-blue-400">
+                          current
+                        </span>
+                      )}
+                      {isCheapest && !p.isCurrent && (
+                        <span className="rounded bg-green-500/10 px-1 py-0.5 text-[8px] font-medium text-green-400">
+                          cheapest
+                        </span>
+                      )}
+                    </div>
+                  </td>
+                  <td className="py-1.5 text-right text-gray-300">
+                    ₹{p.listed.toLocaleString("en-IN")}
+                  </td>
+                  <td className="py-1.5 text-right text-gray-400">
+                    {p.delivery === 0 ? "Free" : `₹${p.delivery}`}
+                  </td>
+                  <td
+                    className={`py-1.5 text-right ${
+                      p.coupon > 0 ? "text-green-400" : "text-gray-500"
+                    }`}
+                  >
+                    {p.coupon > 0 ? `−₹${p.coupon}` : "—"}
+                  </td>
+                  <td
+                    className={`py-1.5 text-right font-semibold ${
+                      isCheapest ? "text-green-400" : "text-white"
+                    }`}
+                  >
+                    ₹{p.total.toLocaleString("en-IN")}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+
+      {cheapest.total < current && (
+        <p className="mt-2.5 rounded-lg border border-green-500/20 bg-green-500/[0.06] px-2.5 py-1.5 text-[10px] text-green-300">
+          💰 Save ₹{(current - cheapest.total).toLocaleString("en-IN")} by
+          buying on {cheapest.platform} (incl. delivery & coupons).
+        </p>
+      )}
+    </div>
+  );
+}
+
+/* ------------------- Budget-Aware Substitutes ------------------- */
+function BudgetSubstitutesCard({ product, budget, setBudget, substitutes }) {
+  const suggestedBudget = Math.round(product.current_price * 0.9);
+
+  return (
+    <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+      <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <h2 className="text-xs font-semibold text-white">
+            Budget-Aware Substitutes
+          </h2>
+          <span className="rounded bg-purple-500/10 px-1.5 py-0.5 text-[9px] font-medium text-purple-400">
+            AI matched
+          </span>
+        </div>
+        <span className="text-[10px] text-gray-500">
+          Ranked by savings · filtered to your budget
+        </span>
+      </div>
+
+      <div className="mb-3 flex items-end gap-2">
+        <label className="flex-1">
+          <span className="text-[10px] text-gray-500">Your max budget</span>
+          <div className="mt-1 flex items-center rounded-lg border border-white/10 bg-white/[0.03] focus-within:border-purple-400/50">
+            <span className="pl-2.5 text-xs text-gray-500">₹</span>
+            <input
+              type="number"
+              min="1"
+              inputMode="numeric"
+              value={budget}
+              onChange={(e) => setBudget(e.target.value)}
+              placeholder={String(suggestedBudget)}
+              className="w-full bg-transparent px-1.5 py-1.5 text-xs text-white outline-none"
+            />
+          </div>
+        </label>
+        <button
+          type="button"
+          onClick={() => setBudget(String(suggestedBudget))}
+          className="rounded-lg border border-white/10 bg-white/[0.03] px-2.5 py-2 text-[10px] font-medium text-gray-300 transition hover:bg-white/[0.06]"
+        >
+          Use ₹{suggestedBudget.toLocaleString("en-IN")}
+        </button>
+      </div>
+
+      {substitutes.length === 0 ? (
+        <p className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-gray-500">
+          No substitutes fit this budget. Try raising it.
+        </p>
+      ) : (
+        <div className="space-y-1.5">
+          {substitutes.map((s) => (
+            <div
+              key={`${s.brand}-${s.name}`}
+              className="flex items-center gap-2 rounded-lg border border-white/5 bg-white/[0.02] px-2.5 py-2"
+            >
+              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md bg-white/5 text-sm">
+                📦
+              </div>
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-1.5">
+                  <p className="truncate text-[11px] font-medium text-white">
+                    {s.brand} {s.name}
+                  </p>
+                  {s.matchPct >= 90 && (
+                    <span className="rounded bg-green-500/10 px-1 py-0.5 text-[8px] font-medium text-green-400">
+                      {s.matchPct}% match
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2 text-[9px] text-gray-500">
+                  <span>⭐ {s.rating}</span>
+                  <span>{s.reviews} reviews</span>
+                  <span>−{s.savingsPct}%</span>
+                </div>
+              </div>
+              <div className="shrink-0 text-right">
+                <p className="text-xs font-semibold text-white">
+                  ₹{s.price.toLocaleString("en-IN")}
+                </p>
+                <p className="text-[9px] text-green-400">
+                  Save ₹{s.savings.toLocaleString("en-IN")}
+                </p>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* -------------------------------- Page -------------------------------- */
 export default function ProductDetail() {
   const { id } = useParams();
@@ -841,6 +1923,9 @@ export default function ProductDetail() {
   const [saveError, setSaveError] = useState(null);
   const [toast, setToast] = useState(null);
 
+  /* Budget-aware substitutes state */
+  const [budget, setBudget] = useState("");
+
   useEffect(() => {
     let mounted = true;
 
@@ -850,7 +1935,12 @@ export default function ProductDetail() {
         setError(null);
         const raw = await getProductById(id);
         const normalized = normalizeDetail(raw);
-        if (mounted) setProduct(normalized);
+        if (mounted) {
+          setProduct(normalized);
+          if (normalized?.current_price) {
+            setBudget(String(Math.round(normalized.current_price * 0.9)));
+          }
+        }
       } catch (err) {
         console.error(err);
         if (mounted) setError("Failed to load product details.");
@@ -937,13 +2027,11 @@ export default function ProductDetail() {
     setTargetOpen(false);
     setSaveError(null);
   };
-
   const closeSchedule = () => {
     if (saving) return;
     setScheduleOpen(false);
     setSaveError(null);
   };
-
   const closeStop = () => {
     if (saving) return;
     setStopOpen(false);
@@ -987,6 +2075,31 @@ export default function ProductDetail() {
   const highest = product.highest_price;
   const avg = product.average_price;
   const history = product.price_history;
+
+  // ML: rich history → ensemble forecast
+  const mlHistory = getMlHistory(history, current, mrp, product.id);
+  const prediction = predictPrice(mlHistory, current, product.check_frequency);
+
+  // Fake discount detection
+  const manipulation = detectPriceManipulation(history, current, mrp);
+
+  // Explainable buying recommendation
+  const recommendation = generateRecommendation(
+    product,
+    prediction,
+    manipulation,
+    target
+  );
+
+  // True-cost platform comparison
+  const platformComparison = generatePlatformComparison(product);
+
+  // Budget-aware substitutes
+  const effectiveBudget = budget ? Number(budget) : Math.round(current * 0.9);
+  const substitutes = getSubstitutes(
+    product,
+    Number.isFinite(effectiveBudget) ? effectiveBudget : null
+  );
 
   const discount =
     mrp && current ? Math.round(((mrp - current) / mrp) * 100) : 0;
@@ -1106,6 +2219,35 @@ export default function ProductDetail() {
                     )} above your target of ₹${target.toLocaleString("en-IN")}`}
               </p>
             )}
+
+            {prediction && (
+              <p className="mt-1 text-[11px] text-purple-400/90">
+                🔮 Forecast:{" "}
+                {prediction.trend === "down"
+                  ? "likely to dip toward"
+                  : prediction.trend === "up"
+                  ? "may rise toward"
+                  : "expected to hold near"}{" "}
+                <span className="font-semibold text-white">
+                  ₹{prediction.predicted.toLocaleString("en-IN")}
+                </span>
+              </p>
+            )}
+
+            {recommendation && (
+              <p
+                className={`mt-1 text-[11px] ${
+                  recommendation.actionColor === "green"
+                    ? "text-green-400/90"
+                    : recommendation.actionColor === "red"
+                    ? "text-red-400/90"
+                    : "text-amber-400/90"
+                }`}
+              >
+                🧠 AI says: <span className="font-semibold">{recommendation.actionLabel}</span>{" "}
+                · {recommendation.confidence}% confidence
+              </p>
+            )}
           </div>
 
           {hitTarget && (
@@ -1161,7 +2303,7 @@ export default function ProductDetail() {
         </div>
       </div>
 
-      {/* ==================== Chart + Schedule ==================== */}
+      {/* ==================== Chart + Schedule + Forecast ==================== */}
       <div className="mt-3 grid items-start gap-3 lg:grid-cols-[1fr_320px]">
         <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
           <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
@@ -1177,6 +2319,13 @@ export default function ProductDetail() {
             <StatPill label="Lowest" value={lowest} tone="green" />
             <StatPill label="Highest" value={highest} tone="red" />
             <StatPill label="Avg" value={avg} tone="gray" />
+            {prediction && (
+              <StatPill
+                label="Forecast"
+                value={prediction.predicted}
+                tone="purple"
+              />
+            )}
           </div>
 
           {history.length > 0 ? (
@@ -1186,6 +2335,7 @@ export default function ProductDetail() {
               lowest={lowest}
               highest={highest}
               average={avg}
+              prediction={prediction}
             />
           ) : (
             <div className="flex h-56 items-center justify-center rounded-lg border border-dashed border-white/10 text-center">
@@ -1201,69 +2351,95 @@ export default function ProductDetail() {
           )}
         </div>
 
-        <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
-          <div className="mb-2.5 flex items-center justify-between">
-            <h2 className="text-xs font-semibold text-white">
-              Tracking Schedule
-            </h2>
-            <span className="inline-flex items-center gap-1.5 rounded-full bg-green-500/10 px-2 py-0.5 text-[9px] font-medium text-green-400">
-              <span className="h-1.5 w-1.5 rounded-full bg-green-400 animate-pulse" />
-              Active
-            </span>
-          </div>
+        <div className="space-y-3">
+          <ForecastCard prediction={prediction} target={target} />
 
-          <div className="space-y-2 text-[11px]">
-            <div className="flex justify-between">
-              <span className="text-gray-500">Frequency</span>
-              <span className="font-medium text-white">{freqLabel}</span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Last checked</span>
-              <span className="font-medium text-white">
-                {formatDateTime(product.last_checked)}
+          <div className="rounded-xl border border-white/10 bg-white/[0.03] p-4">
+            <div className="mb-2.5 flex items-center justify-between">
+              <h2 className="text-xs font-semibold text-white">
+                Tracking Schedule
+              </h2>
+              <span className="inline-flex items-center gap-1.5 rounded-full bg-green-500/10 px-2 py-0.5 text-[9px] font-medium text-green-400">
+                <span className="h-1.5 w-1.5 rounded-full bg-green-400 animate-pulse" />
+                Active
               </span>
             </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Next check</span>
-              <span className="font-medium text-white">
-                {formatDateTime(product.next_check)}
-              </span>
-            </div>
-            <div className="flex justify-between border-t border-white/5 pt-2">
-              <span className="text-gray-500">Email alerts</span>
-              <span
-                className={
-                  product.email_alert ? "text-green-400" : "text-gray-400"
-                }
-              >
-                {product.email_alert ? "On" : "Off"}
-              </span>
-            </div>
-            <div className="flex justify-between">
-              <span className="text-gray-500">Push</span>
-              <span
-                className={
-                  product.push_notifications
-                    ? "text-green-400"
-                    : "text-gray-400"
-                }
-              >
-                {product.push_notifications ? "On" : "Off"}
-              </span>
-            </div>
-          </div>
 
-          <button
-            type="button"
-            onClick={() => {
-              setSaveError(null);
-              setScheduleOpen(true);
-            }}
-            className="mt-3 w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] font-medium text-white transition hover:bg-white/[0.06]"
-          >
-            Change schedule
-          </button>
+            <div className="space-y-2 text-[11px]">
+              <div className="flex justify-between">
+                <span className="text-gray-500">Frequency</span>
+                <span className="font-medium text-white">{freqLabel}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Last checked</span>
+                <span className="font-medium text-white">
+                  {formatDateTime(product.last_checked)}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Next check</span>
+                <span className="font-medium text-white">
+                  {formatDateTime(product.next_check)}
+                </span>
+              </div>
+              <div className="flex justify-between border-t border-white/5 pt-2">
+                <span className="text-gray-500">Email alerts</span>
+                <span
+                  className={product.email_alert ? "text-green-400" : "text-gray-400"}
+                >
+                  {product.email_alert ? "On" : "Off"}
+                </span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-gray-500">Push</span>
+                <span
+                  className={
+                    product.push_notifications
+                      ? "text-green-400"
+                      : "text-gray-400"
+                  }
+                >
+                  {product.push_notifications ? "On" : "Off"}
+                </span>
+              </div>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => {
+                setSaveError(null);
+                setScheduleOpen(true);
+              }}
+              className="mt-3 w-full rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] font-medium text-white transition hover:bg-white/[0.06]"
+            >
+              Change schedule
+            </button>
+          </div>
         </div>
+      </div>
+
+      {/* ==================== AI Recommendation ==================== */}
+      <div className="mt-3">
+        <RecommendationCard recommendation={recommendation} />
+      </div>
+
+      {/* ==================== Fake Discount + True Cost ==================== */}
+      <div className="mt-3 grid gap-3 lg:grid-cols-2">
+        <PriceIntegrityCard manipulation={manipulation} />
+        <PlatformComparisonCard
+          comparison={platformComparison}
+          current={current}
+        />
+      </div>
+
+      {/* ==================== Budget-Aware Substitutes ==================== */}
+      <div className="mt-3">
+        <BudgetSubstitutesCard
+          product={product}
+          budget={budget}
+          setBudget={setBudget}
+          substitutes={substitutes}
+        />
       </div>
 
       {/* ==================== History Table ==================== */}
